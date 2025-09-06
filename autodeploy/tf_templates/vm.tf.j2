@@ -1,0 +1,276 @@
+{% if plan.cloud == "aws" %}
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+    tls = { source = "hashicorp/tls", version = "~> 4.0" }
+    local = { source = "hashicorp/local", version = "~> 2.0" }
+  }
+}
+
+provider "aws" {
+  region = "{{ plan.region }}"
+}
+
+# Generate SSH Key Pair
+resource "tls_private_key" "app_ssh" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+# Store SSH private key locally
+resource "local_file" "ssh_private_key" {
+  content         = tls_private_key.app_ssh.private_key_pem
+  filename        = "${path.module}/ssh_key"
+  file_permission = "0600"
+}
+
+# Store SSH public key locally
+resource "local_file" "ssh_public_key" {
+  content  = tls_private_key.app_ssh.public_key_openssh
+  filename = "${path.module}/ssh_key.pub"
+}
+
+# Security Group
+resource "aws_security_group" "app_sg" {
+  name_prefix = "autodeploy-sg"
+  
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  ingress {
+    from_port   = {{ plan.app_port }}
+    to_port     = {{ plan.app_port }}
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# Key Pair
+resource "aws_key_pair" "app_key" {
+  key_name   = "autodeploy-key"
+  public_key = tls_private_key.app_ssh.public_key_openssh
+}
+
+# EC2 Instance
+resource "aws_instance" "app" {
+  ami           = "ami-0c02fb55956c7d316" # Ubuntu 20.04 LTS
+  instance_type = "{{ plan.instance_type or 't3.micro' }}"
+  key_name      = aws_key_pair.app_key.key_name
+  security_groups = [aws_security_group.app_sg.name]
+
+  user_data = <<-EOT
+{{ plan.user_data }}
+EOT
+
+  tags = { 
+    Name = "autodeploy-app"
+    Environment = "production"
+  }
+}
+
+output "public_ip" {
+  value = aws_instance.app.public_ip
+}
+
+output "ssh_connection_info" {
+  value = <<-EOT
+    SSH连接信息:
+    IP地址: ${aws_instance.app.public_ip}
+    用户名: ubuntu
+    SSH密钥: ssh_key (已保存到本地)
+    
+    连接命令:
+    ssh -i ssh_key ubuntu@${aws_instance.app.public_ip}
+  EOT
+}
+{% elif plan.cloud == "azure" %}
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "~> 3.0" }
+    tls     = { source = "hashicorp/tls", version = "~> 4.0" }
+    local   = { source = "hashicorp/local", version = "~> 2.0" }
+  }
+}
+
+provider "azurerm" {
+  features {}
+  
+  # 使用环境变量进行认证
+  # 可以通过以下方式设置：
+  # export ARM_CLIENT_ID="your-client-id"
+  # export ARM_CLIENT_SECRET="your-client-secret" 
+  # export ARM_SUBSCRIPTION_ID="your-subscription-id"
+  # export ARM_TENANT_ID="your-tenant-id"
+}
+
+# Resource Group
+resource "azurerm_resource_group" "app_rg" {
+  name     = "{{ plan.resource_group_name or 'autodeploy-rg' }}"
+  location = "{{ plan.region }}"
+}
+
+# Virtual Network
+resource "azurerm_virtual_network" "app_vnet" {
+  name                = "autodeploy-vnet"
+  address_space       = ["10.0.0.0/16"]
+  location            = azurerm_resource_group.app_rg.location
+  resource_group_name = azurerm_resource_group.app_rg.name
+}
+
+# Subnet
+resource "azurerm_subnet" "app_subnet" {
+  name                 = "autodeploy-subnet"
+  resource_group_name  = azurerm_resource_group.app_rg.name
+  virtual_network_name = azurerm_virtual_network.app_vnet.name
+  address_prefixes     = ["10.0.1.0/24"]
+}
+
+# Network Security Group
+resource "azurerm_network_security_group" "app_nsg" {
+  name                = "autodeploy-nsg"
+  location            = azurerm_resource_group.app_rg.location
+  resource_group_name = azurerm_resource_group.app_rg.name
+
+  security_rule {
+    name                       = "SSH"
+    priority                   = 1001
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "HTTP"
+    priority                   = 1002
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "{{ plan.app_port }}"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+# Public IP
+resource "azurerm_public_ip" "app_pip" {
+  name                = "autodeploy-pip"
+  resource_group_name = azurerm_resource_group.app_rg.name
+  location            = azurerm_resource_group.app_rg.location
+  allocation_method   = "Static"
+}
+
+# Network Interface
+resource "azurerm_network_interface" "app_nic" {
+  name                = "autodeploy-nic"
+  location            = azurerm_resource_group.app_rg.location
+  resource_group_name = azurerm_resource_group.app_rg.name
+
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = azurerm_subnet.app_subnet.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.app_pip.id
+  }
+}
+
+# Associate NSG with Subnet
+resource "azurerm_subnet_network_security_group_association" "app_nsg_association" {
+  subnet_id                 = azurerm_subnet.app_subnet.id
+  network_security_group_id = azurerm_network_security_group.app_nsg.id
+}
+
+# Generate SSH Key Pair
+resource "tls_private_key" "app_ssh" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+# Store SSH private key locally
+resource "local_file" "ssh_private_key" {
+  content         = tls_private_key.app_ssh.private_key_pem
+  filename        = "${path.module}/ssh_key"
+  file_permission = "0600"
+}
+
+# Store SSH public key locally
+resource "local_file" "ssh_public_key" {
+  content  = tls_private_key.app_ssh.public_key_openssh
+  filename = "${path.module}/ssh_key.pub"
+}
+
+# Linux Virtual Machine
+resource "azurerm_linux_virtual_machine" "app" {
+  name                = "autodeploy-vm"
+  resource_group_name = azurerm_resource_group.app_rg.name
+  location            = azurerm_resource_group.app_rg.location
+  size                = "{{ plan.instance_type or 'Standard_B1s' }}"
+  admin_username      = "azureuser"
+  disable_password_authentication = true
+
+  network_interface_ids = [
+    azurerm_network_interface.app_nic.id,
+  ]
+
+  # SSH Key Authentication
+  admin_ssh_key {
+    username   = "azureuser"
+    public_key = tls_private_key.app_ssh.public_key_openssh
+  }
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "Standard_LRS"
+  }
+
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "0001-com-ubuntu-server-focal"
+    sku       = "20_04-lts-gen2"
+    version   = "latest"
+  }
+
+  user_data = base64encode(<<-EOT
+{{ plan.user_data }}
+EOT
+  )
+}
+
+output "public_ip" {
+  value = azurerm_public_ip.app_pip.ip_address
+}
+
+output "resource_group_name" {
+  value = azurerm_resource_group.app_rg.name
+}
+
+output "ssh_connection_info" {
+  value = <<-EOT
+    SSH连接信息:
+    IP地址: ${azurerm_public_ip.app_pip.ip_address}
+    用户名: azureuser
+    SSH密钥: ssh_key (已保存到本地)
+    
+    连接命令:
+    ssh -i ssh_key azureuser@${azurerm_public_ip.app_pip.ip_address}
+    
+    或者使用密码认证 (如果启用):
+    ssh azureuser@${azurerm_public_ip.app_pip.ip_address}
+  EOT
+}
+{% endif %}

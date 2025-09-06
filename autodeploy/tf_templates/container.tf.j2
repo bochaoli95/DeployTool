@@ -1,0 +1,236 @@
+{% if plan.cloud == "aws" %}
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}
+
+provider "aws" {
+  region = "{{ plan.region }}"
+}
+
+# ECS Cluster
+resource "aws_ecs_cluster" "app_cluster" {
+  name = "autodeploy-cluster"
+}
+
+# ECS Task Definition
+resource "aws_ecs_task_definition" "app_task" {
+  family                   = "autodeploy-app"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.ecs_execution_role.arn
+
+  container_definitions = jsonencode([
+    {
+      name  = "app"
+      image = "nginx:alpine"  # TODO: Build and push actual app image
+      portMappings = [
+        {
+          containerPort = {{ plan.app_port }}
+          hostPort      = {{ plan.app_port }}
+        }
+      ]
+      environment = [
+        {% for key, value in plan.env_vars.items() %}
+        {
+          name  = "{{ key }}"
+          value = "{{ value }}"
+        },
+        {% endfor %}
+      ]
+    }
+  ])
+}
+
+# ECS Service
+resource "aws_ecs_service" "app_service" {
+  name            = "autodeploy-service"
+  cluster         = aws_ecs_cluster.app_cluster.id
+  task_definition = aws_ecs_task_definition.app_task.arn
+  desired_count   = {{ plan.replicas }}
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets          = [aws_subnet.app_subnet.id]
+    security_groups  = [aws_security_group.app_sg.id]
+    assign_public_ip = true
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.app_tg.arn
+    container_name   = "app"
+    container_port   = {{ plan.app_port }}
+  }
+}
+
+# VPC
+resource "aws_vpc" "app_vpc" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+}
+
+resource "aws_subnet" "app_subnet" {
+  vpc_id                  = aws_vpc.app_vpc.id
+  cidr_block              = "10.0.1.0/24"
+  availability_zone       = data.aws_availability_zones.available.names[0]
+  map_public_ip_on_launch = true
+}
+
+# Security Group
+resource "aws_security_group" "app_sg" {
+  name_prefix = "autodeploy-"
+  vpc_id      = aws_vpc.app_vpc.id
+
+  ingress {
+    from_port   = {{ plan.app_port }}
+    to_port     = {{ plan.app_port }}
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# Load Balancer
+resource "aws_lb" "app_lb" {
+  name               = "autodeploy-lb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.app_sg.id]
+  subnets            = [aws_subnet.app_subnet.id]
+}
+
+resource "aws_lb_target_group" "app_tg" {
+  name     = "autodeploy-tg"
+  port     = {{ plan.app_port }}
+  protocol = "HTTP"
+  vpc_id   = aws_vpc.app_vpc.id
+  target_type = "ip"
+
+  health_check {
+    enabled             = true
+    healthy_threshold   = 2
+    interval            = 30
+    matcher             = "200"
+    path                = "{{ plan.healthcheck_path }}"
+    port                = "traffic-port"
+    protocol            = "HTTP"
+    timeout             = {{ plan.healthcheck_timeout }}
+    unhealthy_threshold = 2
+  }
+}
+
+resource "aws_lb_listener" "app_listener" {
+  load_balancer_arn = aws_lb.app_lb.arn
+  port              = "80"
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app_tg.arn
+  }
+}
+
+# IAM Role for ECS
+resource "aws_iam_role" "ecs_execution_role" {
+  name = "ecs-execution-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "ecs-tasks.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_execution_role_policy" {
+  role       = aws_iam_role.ecs_execution_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+# Data sources
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+
+output "load_balancer_url" {
+  value = "http://${aws_lb.app_lb.dns_name}"
+}
+
+output "cluster_name" {
+  value = aws_ecs_cluster.app_cluster.name
+}
+
+{% elif plan.cloud == "azure" %}
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "~> 3.0" }
+  }
+}
+
+provider "azurerm" {
+  features {}
+}
+
+# Container Registry
+resource "azurerm_container_registry" "app_registry" {
+  name                = "autodeployregistry"
+  resource_group_name = azurerm_resource_group.app_rg.name
+  location            = "{{ plan.region }}"
+  sku                 = "Basic"
+  admin_enabled       = true
+}
+
+# Container Instance
+resource "azurerm_container_group" "app_container" {
+  name                = "autodeploy-container"
+  location            = azurerm_resource_group.app_rg.location
+  resource_group_name = azurerm_resource_group.app_rg.name
+  os_type             = "Linux"
+  ip_address_type     = "Public"
+
+  container {
+    name   = "app"
+    image  = "nginx:alpine"  # TODO: Use actual app image
+    cpu    = "0.5"
+    memory = "1.5"
+
+    ports {
+      port     = {{ plan.app_port }}
+      protocol = "TCP"
+    }
+  }
+
+  tags = {
+    Name = "autodeploy-app"
+  }
+}
+
+resource "azurerm_resource_group" "app_rg" {
+  name     = "autodeploy-rg"
+  location = "{{ plan.region }}"
+}
+
+output "container_ip" {
+  value = azurerm_container_group.app_container.ip_address
+}
+
+output "container_fqdn" {
+  value = azurerm_container_group.app_container.fqdn
+}
+{% endif %}

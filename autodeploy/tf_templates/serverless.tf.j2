@@ -1,0 +1,193 @@
+{% if plan.cloud == "aws" %}
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}
+
+provider "aws" {
+  region = "{{ plan.region }}"
+}
+
+# Lambda Function
+resource "aws_lambda_function" "app" {
+  filename         = "app.zip"
+  function_name    = "autodeploy-app"
+  role            = aws_iam_role.lambda_role.arn
+  handler         = "{{ plan.start_module }}.{{ plan.start_app }}"
+  source_code_hash = data.archive_file.app_zip.output_base64sha256
+  runtime         = "python3.9"
+  timeout         = 30
+  memory_size     = 512
+
+  environment {
+    variables = {
+      {% for key, value in plan.env_vars.items() %}
+      {{ key }} = "{{ value }}"
+      {% endfor %}
+    }
+  }
+}
+
+# IAM Role for Lambda
+resource "aws_iam_role" "lambda_role" {
+  name = "lambda-execution-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "lambda.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_policy" {
+  role       = aws_iam_role.lambda_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+# API Gateway
+resource "aws_api_gateway_rest_api" "app_api" {
+  name = "autodeploy-api"
+  
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+}
+
+resource "aws_api_gateway_resource" "app_resource" {
+  rest_api_id = aws_api_gateway_rest_api.app_api.id
+  parent_id   = aws_api_gateway_rest_api.app_api.root_resource_id
+  path_part   = "{proxy+}"
+}
+
+resource "aws_api_gateway_method" "app_method" {
+  rest_api_id   = aws_api_gateway_rest_api.app_api.id
+  resource_id   = aws_api_gateway_resource.app_resource.id
+  http_method   = "ANY"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "app_integration" {
+  rest_api_id = aws_api_gateway_rest_api.app_api.id
+  resource_id = aws_api_gateway_resource.app_resource.id
+  http_method = aws_api_gateway_method.app_method.http_method
+
+  integration_http_method = "POST"
+  type                   = "AWS_PROXY"
+  uri                    = aws_lambda_function.app.invoke_arn
+}
+
+resource "aws_lambda_permission" "api_gw" {
+  statement_id  = "AllowExecutionFromAPIGateway"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.app.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.app_api.execution_arn}/*/*"
+}
+
+resource "aws_api_gateway_deployment" "app_deployment" {
+  depends_on = [
+    aws_api_gateway_integration.app_integration,
+  ]
+
+  rest_api_id = aws_api_gateway_rest_api.app_api.id
+  stage_name  = "prod"
+}
+
+# Create a simple Lambda function package
+data "archive_file" "app_zip" {
+  type        = "zip"
+  output_path = "app.zip"
+  source {
+    content  = <<-EOT
+import json
+
+def handler(event, context):
+    return {
+        'statusCode': 200,
+        'headers': {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*'
+        },
+        'body': json.dumps({
+            'message': 'Hello from AutoDeploy Lambda!',
+            'event': event
+        })
+    }
+EOT
+    filename = "{{ plan.start_module }}.py"
+  }
+}
+
+output "api_url" {
+  value = "${aws_api_gateway_deployment.app_deployment.invoke_url}/{proxy+}"
+}
+
+output "lambda_function_name" {
+  value = aws_lambda_function.app.function_name
+}
+
+{% elif plan.cloud == "azure" %}
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "~> 3.0" }
+  }
+}
+
+provider "azurerm" {
+  features {}
+}
+
+# Function App
+resource "azurerm_function_app" "app" {
+  name                       = "autodeploy-function-app"
+  location                   = azurerm_resource_group.app_rg.location
+  resource_group_name        = azurerm_resource_group.app_rg.name
+  app_service_plan_id        = azurerm_app_service_plan.app_plan.id
+  storage_account_name       = azurerm_storage_account.app_storage.name
+  storage_account_access_key = azurerm_storage_account.app_storage.primary_access_key
+  version                    = "~3"
+
+  app_settings = {
+    {% for key, value in plan.env_vars.items() %}
+    {{ key }} = "{{ value }}"
+    {% endfor %}
+  }
+}
+
+resource "azurerm_resource_group" "app_rg" {
+  name     = "autodeploy-rg"
+  location = "{{ plan.region }}"
+}
+
+resource "azurerm_app_service_plan" "app_plan" {
+  name                = "autodeploy-plan"
+  location            = azurerm_resource_group.app_rg.location
+  resource_group_name = azurerm_resource_group.app_rg.name
+  kind                = "FunctionApp"
+
+  sku {
+    tier = "Dynamic"
+    size = "Y1"
+  }
+}
+
+resource "azurerm_storage_account" "app_storage" {
+  name                     = "autodeploystorage"
+  resource_group_name      = azurerm_resource_group.app_rg.name
+  location                 = azurerm_resource_group.app_rg.location
+  account_tier             = "Standard"
+  account_replication_type = "LRS"
+}
+
+output "function_app_url" {
+  value = "https://${azurerm_function_app.app.default_hostname}"
+}
+{% endif %}

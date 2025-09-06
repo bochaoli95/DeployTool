@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+yum update -y
+yum install -y git python3-pip
+
+# Get code
+cd /home/ec2-user
+if [ ! -d "app" ]; then
+  git clone "{{ repo_url }}" app
+else
+  cd app && git pull && cd ..
+fi
+cd app
+
+if [ -f "requirements.txt" ]; then
+  pip3 install -r requirements.txt
+  pip3 install gunicorn
+  APP_PORT={{ app_port }}
+  nohup gunicorn {{ start_module }}:{{ start_app }} --bind 0.0.0.0:${APP_PORT} > server.log 2>&1 &
+elif [ -f "package.json" ]; then
+  curl -fsSL https://rpm.nodesource.com/setup_18.x | bash -
+  yum install -y nodejs
+  npm install
+  APP_PORT={{ app_port }}
+  nohup npm start > server.log 2>&1 &
+else
+  # Fallback: simple Python HTTP
+  python3 -m http.server 80 > server.log 2>&1 &
+fi
